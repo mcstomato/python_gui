@@ -83,6 +83,63 @@ def prewitt_edge_detection(img_file_TinKen, threshold=50):
 
 
 
+def segment_regions_from_edges(edge_image: np.ndarray, min_area: int = 50, dilate_iter: int = 1) -> tuple[np.ndarray, int, np.ndarray]:
+    """根据边缘图进行简易分割，并用不同颜色填充各个连通区域。
+
+    参数:
+    - edge_image: 单通道二值边缘图 (0/255)
+    - min_area: 过滤过小区域（像素数小于该阈值的区域将被并入背景）
+    - dilate_iter: 对边缘进行膨胀的次数，以增强闭合性
+
+    返回:
+    - color_bgr: 着色后的 BGR 彩色图像，边缘为黑色
+    - num_labels: 区域个数（包含背景）
+    - labels_filtered: 连通标签图（0 为背景/边缘），尺寸与输入一致
+    """
+    if edge_image is None or edge_image.ndim != 2:
+        raise ValueError("segment_regions_from_edges 需要单通道边缘图像")
+
+    # 确保二值化
+    _, bin_edges = cv2.threshold(edge_image, 127, 255, cv2.THRESH_BINARY)
+
+    # 适度膨胀，增强边界闭合，减少泄漏
+    if dilate_iter > 0:
+        kernel = np.ones((3, 3), np.uint8)
+        bin_edges = cv2.dilate(bin_edges, kernel, iterations=int(dilate_iter))
+
+    # 非边缘作为候选区域
+    region_mask = (bin_edges == 0).astype(np.uint8)
+
+    # 连通组件标记
+    num_labels, labels = cv2.connectedComponents(region_mask, connectivity=8)
+
+    # 统计每个标签的面积
+    areas = np.bincount(labels.reshape(-1))
+
+    # 构造颜色表：背景(0)为白色，其它随机色
+    rng = np.random.default_rng(20222281)
+    colors = np.zeros((num_labels, 3), dtype=np.uint8)
+    colors[0] = [255, 255, 255]
+    if num_labels > 1:
+        random_colors = (rng.uniform(60, 255, size=(num_labels - 1, 3))).astype(np.uint8)
+        colors[1:] = random_colors
+
+    # 过滤小区域：并入背景色
+    small_mask = np.isin(labels, np.where(areas < max(1, int(min_area)))[0])
+    labels_filtered = labels.copy()
+    labels_filtered[small_mask] = 0
+
+    # 映射为彩色图
+    color_bgr = colors[labels_filtered]
+    color_bgr = color_bgr.reshape(labels.shape[0], labels.shape[1], 3).copy()
+
+    # 将边缘画为黑色
+    color_bgr[bin_edges > 0] = [0, 0, 0]
+
+    # 返回区域数（过滤小区域后名义上仍计入背景）
+    return color_bgr, int(num_labels), labels_filtered
+
+
 def canny_edge_detection(image_path, low_threshold=50, high_threshold=150, sigma=1.0):
     """
     Canny边缘检测算法的完整实现。
@@ -351,6 +408,8 @@ class EdgeGUI(tk.Tk):
         self.source_image_bgr: np.ndarray | None = None
         self.source_image_gray: np.ndarray | None = None
         self.edge_image: np.ndarray | None = None
+        self.segment_image: np.ndarray | None = None
+        self.segment_labels: np.ndarray | None = None
         self.current_image_path: str | None = None
 
         # 控件更新防重入标志
@@ -413,6 +472,25 @@ class EdgeGUI(tk.Tk):
         self.ksize_value_label = ttk.Label(control_frame, text=str(self.ksize_var.get()))
         self.ksize_value_label.pack(side=tk.LEFT, padx=(0, 8))
 
+        # 同步阈值开关：切换算子时保持当前阈值
+        self.sync_threshold_var = tk.BooleanVar(value=True)
+        self.sync_check = ttk.Checkbutton(
+            control_frame,
+            text="同步阈值",
+            variable=self.sync_threshold_var
+        )
+        self.sync_check.pack(side=tk.LEFT, padx=(12, 0))
+
+        # 分割显示开关
+        self.show_segmentation_var = tk.BooleanVar(value=False)
+        self.seg_check = ttk.Checkbutton(
+            control_frame,
+            text="显示分割",
+            variable=self.show_segmentation_var,
+            command=self._on_segmentation_toggle
+        )
+        self.seg_check.pack(side=tk.LEFT, padx=(12, 0))
+
         # 重置
         self.reset_button = ttk.Button(control_frame, text="重置参数", command=self._on_reset)
         self.reset_button.pack(side=tk.LEFT, padx=(8, 0))
@@ -451,6 +529,16 @@ class EdgeGUI(tk.Tk):
         self.right_label = ttk.Label(self.right_panel)
         self.right_label.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.right_panel.grid_propagate(False)
+        # 浮动标号
+        self._hover_label = tk.Label(self.right_panel, text="", font=("Arial", 10, "bold"), fg="yellow", bg="#000000", bd=0)
+        self._hover_label.place_forget()
+        # 悬停/选中与动画状态
+        self._hover_region_id: int = -1
+        self._selected_region_id: int = -1
+        self._anim_step: int = 0
+        self._anim_max: int = 6
+        self._anim_job = None
+        self._dash_pattern_cache = None  # 与当前图尺寸一致的布尔图案
 
     def _bind_events(self):
         self.algorithm_combo.bind("<<ComboboxSelected>>", lambda e: self._on_algorithm_changed())
@@ -486,6 +574,10 @@ class EdgeGUI(tk.Tk):
         # 重绑精确回调（ttk.Scale 仅支持 command 传字符串值）
         self.threshold_scale.configure(command=on_threshold_changed)
         self.ksize_scale.configure(command=on_ksize_changed)
+        # 右侧画布悬停标注
+        self.right_label.bind("<Motion>", self._on_right_motion)
+        self.right_label.bind("<Leave>", self._on_right_leave)
+        self.right_label.bind("<Button-1>", self._on_right_click)
 
     # --------------- 事件与逻辑 ---------------
     def _on_open(self):
@@ -508,7 +600,9 @@ class EdgeGUI(tk.Tk):
         self._run_edge_detection()
 
     def _on_save(self):
-        if self.edge_image is None:
+        # 根据当前显示内容保存
+        displaying_segment = bool(self.show_segmentation_var.get() and self.segment_image is not None)
+        if (self.edge_image is None) and not displaying_segment:
             messagebox.showinfo("提示", "请先生成边缘结果")
             return
         save_path = filedialog.asksaveasfilename(
@@ -518,8 +612,11 @@ class EdgeGUI(tk.Tk):
         )
         if not save_path:
             return
-        # 边缘图是单通道，直接保存
-        ok = cv2.imwrite(save_path, self.edge_image)
+        if displaying_segment:
+            ok = cv2.imwrite(save_path, self.segment_image)
+        else:
+            # 边缘图是单通道，直接保存
+            ok = cv2.imwrite(save_path, self.edge_image)
         if ok:
             messagebox.showinfo("保存成功", f"已保存到:\n{save_path}")
         else:
@@ -549,11 +646,16 @@ class EdgeGUI(tk.Tk):
             except Exception as exc:
                 messagebox.showerror("Canny 界面错误", str(exc))
             return
-        # 非 Canny：根据算法给一个合理阈值初值并运行
-        self.threshold_scale.set(30 if algo == "Roberts" else 50)
+        # 非 Canny：若未开启同步阈值，则按算法设置默认阈值；否则保留当前阈值
+        if not bool(self.sync_threshold_var.get()):
+            self.threshold_scale.set(30 if algo == "Roberts" else 50)
         self._run_edge_detection()
 
     def _on_params_changed(self):
+        self._run_edge_detection()
+
+    def _on_segmentation_toggle(self):
+        # 勾选切换时立即更新显示/计算
         self._run_edge_detection()
 
     def _update_ksize_state(self):
@@ -589,6 +691,20 @@ class EdgeGUI(tk.Tk):
             return
 
         self.edge_image = edges
+        # 根据开关生成/清理分割结果
+        if bool(self.show_segmentation_var.get()):
+            try:
+                seg_color, num_labels, labels = segment_regions_from_edges(self.edge_image, min_area=80, dilate_iter=1)
+            except Exception as exc:
+                messagebox.showerror("分割失败", f"错误: {exc}")
+                seg_color, num_labels, labels = None, 0, None
+            self.segment_image = seg_color
+            self.segment_labels = labels
+            self._last_region_count = int(num_labels) if 'num_labels' in locals() else 0
+        else:
+            self.segment_image = None
+            self.segment_labels = None
+            self._last_region_count = 0
         self._refresh_images()
         self._update_info()
 
@@ -605,8 +721,18 @@ class EdgeGUI(tk.Tk):
         self.left_label.configure(image=left_tk)
         self.left_label.image = left_tk
 
-        # 右侧显示边缘图
-        right_tk = _numpy_to_tk_image(self.edge_image, (right_w, right_h)) if self.edge_image is not None else None
+        # 右侧显示：若开启分割则显示彩色分割，否则显示边缘图
+        img_to_show = None
+        if bool(getattr(self, 'show_segmentation_var', False)) and self.segment_image is not None:
+            img_to_show = self._compose_segment_view()
+        else:
+            img_to_show = self.edge_image
+        # 记录用于坐标映射的尺寸信息
+        self._right_display_size = (right_w, right_h)
+        self._right_image_shape = None
+        if img_to_show is not None:
+            self._right_image_shape = img_to_show.shape[:2]  # (h, w)
+        right_tk = _numpy_to_tk_image(img_to_show, (right_w, right_h)) if img_to_show is not None else None
         self.right_label.configure(image=right_tk)
         self.right_label.image = right_tk
 
@@ -619,11 +745,170 @@ class EdgeGUI(tk.Tk):
             edge_pixels = int((self.edge_image > 0).sum())
             total_pixels = int(w * h)
             ratio = 100.0 * edge_pixels / max(1, total_pixels)
-            self.info_label.config(
-                text=f"尺寸: {w}x{h}  |  算法: {self.algorithm_var.get()}  |  阈值: {self.threshold_var.get()}  |  边缘像素: {edge_pixels} ({ratio:.2f}%)"
-            )
+            base = f"尺寸: {w}x{h}  |  算法: {self.algorithm_var.get()}  |  阈值: {self.threshold_var.get()}  |  边缘像素: {edge_pixels} ({ratio:.2f}%)"
+            if bool(getattr(self, 'show_segmentation_var', False)) and getattr(self, '_last_region_count', 0) > 0:
+                base += f"  |  区域数: {self._last_region_count}"
+            self.info_label.config(text=base)
         else:
             self.info_label.config(text=f"尺寸: {w}x{h}")
+
+    # ---------- 悬停标注处理 ----------
+    def _map_right_label_xy_to_image_ij(self, x: int, y: int) -> tuple[int, int] | None:
+        # 将右侧标签控件内坐标映射到图像坐标
+        if not hasattr(self, '_right_display_size') or self._right_image_shape is None:
+            return None
+        disp_w = max(1, int(self._right_display_size[0]))
+        disp_h = max(1, int(self._right_display_size[1]))
+        img_h, img_w = self._right_image_shape
+        # 计算缩放比例（保持等比）
+        scale = min(disp_w / img_w, disp_h / img_h)
+        draw_w = int(img_w * scale)
+        draw_h = int(img_h * scale)
+        # 计算居中偏移（ttk.Label 默认置中）
+        offset_x = (disp_w - draw_w) // 2
+        offset_y = (disp_h - draw_h) // 2
+        rel_x = x - offset_x
+        rel_y = y - offset_y
+        if rel_x < 0 or rel_y < 0 or rel_x >= draw_w or rel_y >= draw_h:
+            return None
+        # 映射回原图坐标
+        img_j = int(rel_x / scale)
+        img_i = int(rel_y / scale)
+        img_i = max(0, min(img_h - 1, img_i))
+        img_j = max(0, min(img_w - 1, img_j))
+        return (img_i, img_j)
+
+    def _on_right_motion(self, event):
+        # 仅在显示分割且有标签图时响应
+        if not bool(getattr(self, 'show_segmentation_var', False)):
+            self._hover_label.place_forget()
+            return
+        if self.segment_labels is None:
+            self._hover_label.place_forget()
+            return
+        ij = self._map_right_label_xy_to_image_ij(event.x, event.y)
+        if ij is None:
+            self._hover_label.place_forget()
+            if self._hover_region_id != -1:
+                self._hover_region_id = -1
+                self._refresh_images()
+            return
+        i, j = ij
+        label_id = int(self.segment_labels[i, j])
+        if label_id <= 0:
+            self._hover_label.place_forget()
+            if self._hover_region_id != -1:
+                self._hover_region_id = -1
+                self._refresh_images()
+            return
+        # 在鼠标附近显示编号
+        self._hover_label.configure(text=str(label_id))
+        # 防止越界，微调位置
+        x = max(0, min(self.right_panel.winfo_width() - 40, event.x + 12))
+        y = max(0, min(self.right_panel.winfo_height() - 20, event.y + 8))
+        self._hover_label.place(x=x, y=y)
+        if self._hover_region_id != label_id:
+            self._hover_region_id = label_id
+            self._refresh_images()
+
+    def _on_right_leave(self, event):
+        self._hover_label.place_forget()
+        if self._hover_region_id != -1:
+            self._hover_region_id = -1
+            self._refresh_images()
+
+    def _on_right_click(self, event):
+        if not bool(getattr(self, 'show_segmentation_var', False)) or self.segment_labels is None:
+            return
+        ij = self._map_right_label_xy_to_image_ij(event.x, event.y)
+        if ij is None:
+            return
+        i, j = ij
+        label_id = int(self.segment_labels[i, j])
+        if label_id <= 0:
+            return
+        self._selected_region_id = label_id
+        self._start_selection_animation()
+        self._refresh_images()
+
+    # ---------- 组合分割视图（虚线边界 + 放大动画） ----------
+    def _compose_segment_view(self) -> np.ndarray:
+        base = self.segment_image
+        if base is None or self.segment_labels is None:
+            return base
+        img = base.copy()
+        h, w = img.shape[:2]
+        # 初始化/刷新虚线图案缓存
+        if self._dash_pattern_cache is None or self._dash_pattern_cache.shape[:2] != (h, w):
+            yy, xx = np.mgrid[0:h, 0:w]
+            # 斜向虚线图案，dash_len 控制虚线间隔
+            dash_len = 8
+            pattern = (((xx + yy) // dash_len) % 2) == 0
+            self._dash_pattern_cache = pattern.astype(np.uint8)
+
+        # 悬停边界高亮（虚线）
+        if self._hover_region_id > 0:
+            mask = (self.segment_labels == self._hover_region_id).astype(np.uint8) * 255
+            border = self._extract_border(mask)
+            dashed = cv2.bitwise_and(border, border, mask=self._dash_pattern_cache * 255)
+            # 将虚线绘制为亮黄色
+            img[dashed > 0] = [0, 255, 255]
+
+        # 点击后轻微“放大”动画（用膨胀模拟区域外扩，并轻度提亮）
+        if self._selected_region_id > 0:
+            sel = (self.segment_labels == self._selected_region_id).astype(np.uint8) * 255
+            grow = max(0, int(self._anim_step))
+            if grow > 0:
+                ksize = 1 + 2 * grow
+                kernel = np.ones((ksize, ksize), np.uint8)
+                sel_grown = cv2.dilate(sel, kernel, iterations=1)
+            else:
+                sel_grown = sel
+            # 合成：对选中区域进行轻微提亮和对比增强
+            region = (sel_grown > 0)
+            if np.any(region):
+                # HSV 提亮
+                hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+                hsv[..., 2][region] = np.clip(hsv[..., 2][region] * 1.15 + 10, 0, 255)
+                img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_BGR2HSV)
+                img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+            # 同时在边界叠加粗虚线
+            border_sel = self._extract_border(sel_grown)
+            dashed2 = cv2.bitwise_and(border_sel, border_sel, mask=self._dash_pattern_cache * 255)
+            img[dashed2 > 0] = [0, 255, 255]
+
+        return img
+
+    def _extract_border(self, mask255: np.ndarray) -> np.ndarray:
+        # 通过形态学梯度提取边界
+        kernel = np.ones((3, 3), np.uint8)
+        er = cv2.erode(mask255, kernel, iterations=1)
+        border = cv2.subtract(mask255, er)
+        return border
+
+    def _start_selection_animation(self):
+        self._anim_step = 0
+        if self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+        self._anim_tick()
+
+    def _anim_tick(self):
+        if self._selected_region_id <= 0:
+            self._anim_job = None
+            return
+        # 来回往返（0..max..0）
+        period = self._anim_max * 2
+        t = getattr(self, '_anim_t', 0)
+        t = (t + 1) % period
+        self._anim_t = t
+        step = t if t <= self._anim_max else (period - t)
+        self._anim_step = step
+        self._refresh_images()
+        self._anim_job = self.after(80, self._anim_tick)
 
     def _on_window_resize(self, event):
         # 去抖动：窗口频繁变化时只在最后一次触发后刷新
